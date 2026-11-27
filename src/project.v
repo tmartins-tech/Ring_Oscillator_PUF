@@ -21,6 +21,18 @@ endmodule
 module sky130_fd_sc_hd__nand2_1 (input wire A, input wire B, output wire Y);
     assign Y = ~(A & B);
 endmodule
+// These models are used ONLY by RTL tests.  The GDS flow and gate-level
+// tests use the real SKY130 HD cells below.
+module sky130_fd_sc_hd__inv_1 (input wire A, output wire Y);
+    assign Y = ~A;
+endmodule
+module sky130_fd_sc_hd__dfrtp_1 (
+    input wire CLK, input wire D, input wire RESET_B, output reg Q
+);
+    always @(posedge CLK or negedge RESET_B)
+        if (!RESET_B) Q <= 1'b0;
+        else          Q <= D;
+endmodule
 `endif
 
 (* keep_hierarchy = "yes" *)
@@ -58,27 +70,33 @@ module ro_puf_v8_ripple24 (
     output wire [23:0] count,
     output reg        overflow
 );
-    // Every ripple stage is an INDEPENDENT flip-flop with its own clock.
-    // Do not write to different slices of a shared reg from multiple always
-    // blocks: Verilator rejects that as MULTIDRIVEN, and it obscures the CDC.
+    // Explicit SKY130 implementation rather than Yosys-inferred toggle FFs.
+    // One resettable DFF and one inverter per stage.  The inverter provides
+    // both D = ~Q for toggling and the positive-going edge that clocks the
+    // following stage when the preceding Q falls.
+    // This prevents synthesis from remapping the ripple stages into a
+    // different FF/clock polarity.  It does NOT prove electrical performance.
     (* keep = "true" *) wire [23:0] q;
+    (* keep = "true" *) wire [23:0] q_bar;
     genvar k;
     generate
         for (k = 0; k < 24; k = k + 1) begin : g_bit
-            (* keep = "true" *) reg q_bit;
-            wire c;
+            wire stage_clk;
             if (k == 0) begin : g_first
-                assign c = clk_edges;
+                assign stage_clk = clk_edges;
             end else begin : g_next
-                assign c = ~q[k-1];
+                assign stage_clk = q_bar[k-1];
             end
-            always @(posedge c or negedge rst_count_n) begin
-                if (!rst_count_n)
-                    q_bit <= 1'b0;
-                else
-                    q_bit <= ~q_bit;
-            end
-            assign q[k] = q_bit;
+
+            (* keep = "true", dont_touch = "true" *)
+            sky130_fd_sc_hd__inv_1 u_toggle_inv (
+                .A(q[k]), .Y(q_bar[k])
+            );
+            (* keep = "true", dont_touch = "true" *)
+            sky130_fd_sc_hd__dfrtp_1 u_count_ff (
+                .CLK(stage_clk), .D(q_bar[k]),
+                .RESET_B(rst_count_n), .Q(q[k])
+            );
         end
     endgenerate
 
