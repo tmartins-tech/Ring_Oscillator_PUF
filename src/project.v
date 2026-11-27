@@ -156,20 +156,30 @@ module tt_um_tmartins_ro_puf_v8 (
     wire selected_a = bank_a[selected_index];
     wire selected_b = bank_b[selected_index];
 
-    // Real-hardware digital self-test clock source.  Only used when ui[6]
-    // was high at START, and never enables the oscillator banks.
-    // Negedge-derived phases avoid clock gating at the exact FSM posedge.
-    reg [1:0] test_phase;
-    always @(negedge clk or negedge rst_n) begin
-        if (!rst_n)
-            test_phase <= 2'b00;
-        else if (!running)
-            test_phase <= 2'b00;
-        else
-            test_phase <= test_phase + 2'b01;
+    // Digital self-test: both clocks come from registered flip-flop outputs.
+    // Keep ALL self-test sequential logic on the same positive edge as the
+    // reference controller.  This avoids a separate inverted-clk domain in
+    // the synthesized netlist.  A toggles once per reference clock (512
+    // rising edges / 1024 cycles).  B toggles every second reference cycle
+    // when TEST_SLOW_B=1 (256 rising edges / 1024 cycles).
+    // Both flops are reset to known levels whenever the run is inactive.
+    (* keep = "true" *) reg test_a_q;
+    (* keep = "true" *) reg test_b_half_q;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            test_a_q      <= 1'b0;
+            test_b_half_q <= 1'b0;
+        end else if (!running) begin
+            test_a_q      <= 1'b0;
+            test_b_half_q <= 1'b0;
+        end else begin
+            test_a_q <= ~test_a_q;
+            if (test_a_q)
+                test_b_half_q <= ~test_b_half_q;
+        end
     end
-    wire test_a = test_phase[0]; // 512 rising edges in 1024 clk periods
-    wire test_b = test_slow_b_q ? test_phase[1] : test_phase[0];
+    wire test_a = test_a_q;
+    wire test_b = test_slow_b_q ? test_b_half_q : test_a_q;
     wire edge_clk_a = test_mode_q ? test_a : selected_a;
     wire edge_clk_b = test_mode_q ? test_b : selected_b;
 
