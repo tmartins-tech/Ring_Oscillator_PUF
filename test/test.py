@@ -131,3 +131,154 @@ async def test_digital_self_test_and_byte_readout(dut):
     assert await read_count(dut, 3) == 256
     assert await addr(dut, 7) == 0
     dut._log.info("V8 digital self-test: count, compare, tie and readout PASS")
+
+
+async def initialise(dut):
+    """Independent reset/clock setup for each Cocotb test."""
+    dut.clk.value = 0
+    dut.rst_n.value = 0
+    dut.ena.value = 1
+    dut.ui_in.value = 0
+    dut.uio_in.value = 6
+    cocotb.start_soon(Clock(dut.clk, 20, unit="ns").start())
+    await cycles(dut, 6)
+    assert int(dut.uio_oe.value) == 0xF8
+    dut.rst_n.value = 1
+    await cycles(dut, 6)
+
+
+async def check_saved(dut, expected_a, expected_b, expected_status):
+    """Check both 24-bit values through the actual byte read port."""
+    a = await read_count(dut, 0)
+    b = await read_count(dut, 3)
+    status = await addr(dut, 6)
+    assert (a, b) == (expected_a, expected_b), (
+        f"Saved counter values {(a, b)} != {(expected_a, expected_b)}"
+    )
+    assert status == expected_status, (
+        f"Status {status:#04x} != {expected_status:#04x}"
+    )
+    assert (int(dut.uio_out.value) >> 6) & 1 == 1, "DONE must be high"
+    return a, b
+
+
+@cocotb.test()
+async def test_b_faster_than_a(dut):
+    """Physical comparator's B>A branch, using known clocks: A=256, B=512."""
+    await initialise(dut)
+    # Reserved test index 30 swaps derived test frequencies; normal mode is
+    # entirely unchanged and can still select physical RO30 on both banks.
+    await start(dut, idx=30, half_b=True)
+    observed_a, observed_b = await wait_done(dut)
+    assert (observed_a, observed_b) == (256, 512), (
+        f"Unexpected test clock pulses: {observed_a}/{observed_b}"
+    )
+    await check_saved(dut, 256, 512, 0xC4)
+    assert (int(dut.uio_out.value) & 0xE0) == 0x40, (
+        "B>A: DONE=1, PUF=0, TIE=0 required"
+    )
+    await cycles(dut, 32)
+    await check_saved(dut, 256, 512, 0xC4)
+
+
+@cocotb.test()
+async def test_no_pulses_invalid_not_tie(dut):
+    """A dead RO (one or both sides) must not report a valid PUF bit."""
+    await initialise(dut)
+    # Special indices are effective ONLY when TEST_MODE=1.
+    # 29=no A, 28=no B, 25=no A and no B.
+    cases = (
+        (29, 0, 512),
+        (28, 512, 0),
+        (25, 0, 0),
+    )
+    for index, expected_a, expected_b in cases:
+        await start(dut, idx=index, half_b=False)
+        pulses = await wait_done(dut)
+        assert pulses == (expected_a, expected_b), (
+            f"Index {index}: output pulses {pulses}, "
+            f"expected {(expected_a, expected_b)}"
+        )
+        await check_saved(dut, expected_a, expected_b, 0x44)
+        # Status 0x44 = TEST_MODE + DONE; VALID=0, TIE=0, PUF=0.
+        assert (int(dut.uio_out.value) & 0xE0) == 0x40
+        assert await addr(dut, 7) == 0
+
+
+@cocotb.test()
+async def test_overflow_status_invalidation_injected(dut):
+    """Test overflow *handling*, not a real 24-bit counter wraparound.
+
+    Indices 27/26 inject A/B overflow after capture.  This verifies the
+    externally visible OVERFLOW/VALID/PUF/TIE status path in RTL and GL.
+    It does NOT prove that the physical 24-bit ripple rollover detector
+    correctly trips after 16,777,216 impulses.
+    """
+    await initialise(dut)
+    for index, expected_status in ((27, 0x54), (26, 0x64)):
+        await start(dut, idx=index, half_b=False)
+        pulses = await wait_done(dut)
+        assert pulses == (512, 512)
+        await check_saved(dut, 512, 512, expected_status)
+        assert (int(dut.uio_out.value) & 0xE0) == 0x40
+
+
+@cocotb.test()
+async def test_reset_in_the_middle_and_restart(dut):
+    """Reset must abort a partial measurement and permit a clean restart."""
+    await initialise(dut)
+    await start(dut, idx=31, half_b=False)
+    await cycles(dut, 103)
+    # No result can yet be valid before 1024 reference-clock cycles.
+    status = await addr(dut, 6)
+    assert status & 0x08, "Expected BUSY before reset"
+    assert not (status & 0x84), "Unexpected valid/DONE during measurement"
+    dut.rst_n.value = 0
+    await cycles(dut, 6)
+    assert await read_count(dut, 0) == 0
+    assert await read_count(dut, 3) == 0
+    assert await addr(dut, 6) == 0
+    assert (int(dut.uio_out.value) & 0xE0) == 0
+    dut.rst_n.value = 1
+    await cycles(dut, 6)
+    await start(dut, idx=7, half_b=True)
+    await wait_done(dut)
+    await check_saved(dut, 512, 256, 0xC5)
+
+
+@cocotb.test()
+async def test_ena_abort_then_restart(dut):
+    """Deasserting Tiny Tapeout enable mid-run must not publish DONE."""
+    await initialise(dut)
+    await start(dut, idx=31, half_b=False)
+    await cycles(dut, 81)
+    dut.ena.value = 0
+    await cycles(dut, 6)
+    status = await addr(dut, 6)
+    assert (status & 0x8D) == 0, (
+        f"Disabled circuit must not report VALID/BUSY/DONE/PUF: {status:#04x}"
+    )
+    assert (int(dut.uio_out.value) & 0xE0) == 0
+    dut.ena.value = 1
+    await cycles(dut, 6)
+    await start(dut, idx=7, half_b=True)
+    await wait_done(dut)
+    await check_saved(dut, 512, 256, 0xC5)
+
+
+@cocotb.test()
+async def test_start_ignored_during_busy(dut):
+    """A second START while RUN must not change active configuration."""
+    await initialise(dut)
+    await start(dut, idx=31, half_b=False)
+    await cycles(dut, 50)
+    # Deliberately request another measurement with a different TEST profile.
+    dut.ui_in.value = (30 & 31) | (1 << 6) | (1 << 7) | (1 << 5)
+    await cycles(dut, 5)
+    dut.ui_in.value = (30 & 31) | (1 << 6) | (1 << 7)
+    await wait_done(dut)  # Monitoring starts partway through this acquisition.
+    await check_saved(dut, 512, 512, 0xC6)
+    # A fresh START after DONE must work with a new test profile.
+    await start(dut, idx=30, half_b=True)
+    await wait_done(dut)
+    await check_saved(dut, 256, 512, 0xC4)
