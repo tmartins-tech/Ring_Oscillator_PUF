@@ -39,12 +39,29 @@ async def start(dut, idx, half_b):
 
 
 async def wait_done(dut):
-    # Include two startup stages, 1024 measured cycles and drain/capture.
+    # Also observe the physical TEST_A/TEST_B monitor pins while running.
+    # This distinguishes a wrong test-clock source from an incorrect ripple
+    # counter if the gate-level netlist disagrees with RTL.
+    prev = int(dut.uio_out.value)
+    prev_a = (prev >> 3) & 1
+    prev_b = (prev >> 4) & 1
+    observed_a = observed_b = 0
     for _ in range(1200):
-        await cycles(dut, 1)
-        status = int(dut.uio_out.value)
-        if (status >> 6) & 1:
-            return
+        await ClockCycles(dut.clk, 1)
+        # Allow registered test clocks and their GL output paths to settle.
+        await Timer(7, unit="ns")
+        pins = int(dut.uio_out.value)
+        now_a = (pins >> 3) & 1
+        now_b = (pins >> 4) & 1
+        observed_a += int(now_a and not prev_a)
+        observed_b += int(now_b and not prev_b)
+        prev_a, prev_b = now_a, now_b
+        if (pins >> 6) & 1:
+            dut._log.info(
+                "Observed test output pulses: A=%d B=%d",
+                observed_a, observed_b
+            )
+            return observed_a, observed_b
     raise AssertionError("DONE did not arrive within 1200 reference cycles")
 
 
@@ -66,20 +83,34 @@ async def test_digital_self_test_and_byte_readout(dut):
     await start(dut, idx=31, half_b=False)
     # Change challenge while running; latched selector is unchanged.
     dut.ui_in.value = (1 << 6) | 2
-    await wait_done(dut)
+    observed_a, observed_b = await wait_done(dut)
     a = await read_count(dut, 0)
     b = await read_count(dut, 3)
-    assert (a, b) == (512, 512), f"expected (512,512), got ({a},{b})"
+    assert (observed_a, observed_b) == (512, 512), (
+        f"TEST CLOCK GENERATOR: expected 512/512 output pulses, "
+        f"observed {observed_a}/{observed_b}; saved {a}/{b}"
+    )
+    assert (a, b) == (512, 512), (
+        f"RIPPLE COUNT/CAPTURE: 512/512 pulses observed; "
+        f"saved {a}/{b} (expected 512/512)"
+    )
     status = await addr(dut, 6)
     assert status & 0xFF == 0xC6, f"TIE status error: {status:#04x}"
     assert (int(dut.uio_out.value) & 0xE0) == 0xC0, "DONE/TIE expected, PUF=0"
 
     # B test-clock is 1/2 A: 512 vs 256, unambiguous bit 1.
     await start(dut, idx=7, half_b=True)
-    await wait_done(dut)
+    observed_a, observed_b = await wait_done(dut)
     a = await read_count(dut, 0)
     b = await read_count(dut, 3)
-    assert (a, b) == (512, 256), f"expected (512,256), got ({a},{b})"
+    assert (observed_a, observed_b) == (512, 256), (
+        f"TEST CLOCK GENERATOR: expected 512/256 output pulses, "
+        f"observed {observed_a}/{observed_b}; saved {a}/{b}"
+    )
+    assert (a, b) == (512, 256), (
+        f"RIPPLE COUNT/CAPTURE: 512/256 pulses observed; "
+        f"saved {a}/{b} (expected 512/256)"
+    )
     status = await addr(dut, 6)
     assert status == 0xC5, f"non-tie status error: {status:#04x}"
     assert (int(dut.uio_out.value) & 0xE0) == 0x60, "PUF=1, DONE=1, TIE=0"
