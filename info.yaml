@@ -6,7 +6,7 @@ project:
   description: "Two banks of 32 enabled SKY130 ring oscillators, common selection, 24-bit ripple counters, compare/readout and digital self-test"
   language: "Verilog"
   clock_hz: 0 # External reference clock is user-configurable; count window is 1024 cycles
-  tiles: "2x2" # Initial layout allocation; confirm fit using the GDS job
+  tiles: "1x1" # Single Tiny Tapeout SKY130 tile; physical fit must be verified by GDS
   top_module: "tt_um_tmartins_ro_puf_v8"
   source_files:
     - "project.v"
