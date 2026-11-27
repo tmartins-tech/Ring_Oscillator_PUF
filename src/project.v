@@ -1,27 +1,300 @@
 /*
- * Copyright (c) 2024 Your Name
+ * RO-PUF V8 - 2 x 32 enabled, 15-inversion ring oscillators (SKY130 HD)
+ *             2 x 24-bit asynchronous ripple counters, shared challenge
+ *             1024 reference-clock-cycle acquisition, 8-bit read port
+ *
+ * A digital SELF-TEST mode uses derived reference clocks instead of ring
+ * oscillators, allowing RTL AND gate-level checks of the whole readout path.
+ *
+ * Important: pre-silicon candidate; physical RO oscillation, ripple timing
+ * and counter stop/capture must be assessed in extracted/SPICE simulations.
  * SPDX-License-Identifier: Apache-2.0
  */
-
 `default_nettype none
 
-module tt_um_example (
-    input  wire [7:0] ui_in,    // Dedicated inputs
-    output wire [7:0] uo_out,   // Dedicated outputs
-    input  wire [7:0] uio_in,   // IOs: Input path
-    output wire [7:0] uio_out,  // IOs: Output path
-    output wire [7:0] uio_oe,   // IOs: Enable path (active high: 0=input, 1=output)
-    input  wire       ena,      // always 1 when the design is powered, so you can ignore it
-    input  wire       clk,      // clock
-    input  wire       rst_n     // reset_n - low to reset
-);
-
-  // All output pins must be assigned. If not used, assign to 0.
-  assign uo_out  = ui_in + uio_in;  // Example: ou_out is the sum of ui_in and uio_in
-  assign uio_out = 0;
-  assign uio_oe  = 0;
-
-  // List all unused inputs to prevent warnings
-  wire _unused = &{ena, clk, rst_n, 1'b0};
-
+// This simple functional model is used ONLY by RTL tests.  The physical
+// design uses the actual SKY130 standard cells, not these model definitions.
+`ifdef RTL_TEST
+module sky130_fd_sc_hd__inv_2 (input wire A, output wire Y);
+    assign Y = ~A;
 endmodule
+module sky130_fd_sc_hd__nand2_1 (input wire A, input wire B, output wire Y);
+    assign Y = ~(A & B);
+endmodule
+`endif
+
+(* keep_hierarchy = "yes" *)
+module ro_puf_v8_ring15 (
+    input  wire en,
+    output wire osc
+);
+    // 14 inverters + 1 inverting NAND = 15 inverting stages.
+    // The NAND holds the loop inactive when en=0.
+    (* keep = "true" *) wire [14:0] node;
+    (* keep = "true", dont_touch = "true" *)
+    sky130_fd_sc_hd__nand2_1 u_nand (
+        .A(node[14]), .B(en), .Y(node[0])
+    );
+    genvar j;
+    generate
+        for (j = 0; j < 14; j = j + 1) begin : g_inv
+            (* keep = "true", dont_touch = "true" *)
+            sky130_fd_sc_hd__inv_2 u_inv (
+                .A(node[j]), .Y(node[j+1])
+            );
+        end
+    endgenerate
+    assign osc = node[14];
+endmodule
+
+// Ripple counter, 24-bit modulo count + sticky overflow.
+// This is a true ripple topology: only bit zero is clocked by the selected
+// oscillator; each following bit toggles on the falling edge of previous Q.
+// After stopping the oscillator the bits must be left to settle before capture.
+(* keep_hierarchy = "yes" *)
+module ro_puf_v8_ripple24 (
+    input  wire       clk_edges,
+    input  wire       rst_count_n,
+    output wire [23:0] count,
+    output reg        overflow
+);
+    (* keep = "true" *) reg [23:0] q;
+    genvar k;
+    generate
+        for (k = 0; k < 24; k = k + 1) begin : g_bit
+            wire c;
+            if (k == 0) begin : g_first
+                assign c = clk_edges;
+            end else begin : g_next
+                assign c = ~q[k-1];
+            end
+            always @(posedge c or negedge rst_count_n) begin
+                if (!rst_count_n)
+                    q[k] <= 1'b0;
+                else
+                    q[k] <= ~q[k];
+            end
+        end
+    endgenerate
+
+    // Set on FIRST 24-bit rollover and remain set until reset.
+    wire rollover_clk = ~q[23];
+    always @(posedge rollover_clk or negedge rst_count_n) begin
+        if (!rst_count_n)
+            overflow <= 1'b0;
+        else
+            overflow <= 1'b1;
+    end
+    assign count = q;
+endmodule
+
+module tt_um_tmartins_ro_puf_v8 (
+    input  wire [7:0] ui_in,
+    output wire [7:0] uo_out,
+    input  wire [7:0] uio_in,
+    output wire [7:0] uio_out,
+    output wire [7:0] uio_oe,
+    input  wire       ena,
+    input  wire       clk,
+    input  wire       rst_n
+);
+    // ui[4:0]  common RO index 0..31
+    // ui[5]    START rising edge (2-stage synchronized)
+    // ui[6]    TEST_MODE: use digital test clocks, no oscillators
+    // ui[7]    TEST_SLOW_B: B = 1/2 A when TEST_MODE=1; else B=A
+    // uio[2:0] INPUT: byte address for uo_out[7:0]
+    // uio[3]   OUTPUT: active oscillator/test signal A (optional monitor)
+    // uio[4]   OUTPUT: active oscillator/test signal B (optional monitor)
+    // uio[5]   OUTPUT: PUF_BIT (1 if A>B, 0 otherwise)
+    // uio[6]   OUTPUT: DONE (stays high until next start)
+    // uio[7]   OUTPUT: TIE (counts equal; valid only with DONE)
+
+    localparam [2:0] S_IDLE    = 3'd0;
+    localparam [2:0] S_CLEAR   = 3'd1;
+    localparam [2:0] S_ARM     = 3'd2;
+    localparam [2:0] S_RUN     = 3'd3;
+    localparam [2:0] S_DRAIN   = 3'd4;
+    localparam [2:0] S_CAPTURE = 3'd5;
+
+    localparam [9:0] LAST_RUN   = 10'd1023; // 1024 full clk periods
+    localparam [4:0] LAST_DRAIN = 5'd15;    // 16 clk periods after stop
+
+    reg [2:0] state;
+    reg [9:0] run_cycles;
+    reg [4:0] drain_cycles;
+    reg [4:0] selected_index;
+    reg       test_mode_q, test_slow_b_q;
+    reg       done_q, puf_bit_q, tie_q, ov_a_q, ov_b_q;
+    reg [23:0] saved_a, saved_b;
+
+    reg start_meta, start_sync, start_delay;
+    wire start_pulse = start_sync & ~start_delay;
+    wire running = ena && rst_n && (state == S_RUN);
+    wire ro_running = running && !test_mode_q;
+    // Asynchronous reset applied while CLEAR. Released for one full ARM cycle
+    // before either oscillator is activated. ARM is not RO stabilization.
+    wire rst_count_n = rst_n && ena && (state != S_CLEAR);
+
+    (* keep = "true" *) wire [31:0] bank_a, bank_b;
+    genvar i;
+    generate
+        for (i = 0; i < 32; i = i + 1) begin : g_banks
+            wire local_enable = ro_running && (selected_index == i);
+            (* keep = "true", dont_touch = "true" *)
+            ro_puf_v8_ring15 u_ring_a (.en(local_enable), .osc(bank_a[i]));
+            (* keep = "true", dont_touch = "true" *)
+            ro_puf_v8_ring15 u_ring_b (.en(local_enable), .osc(bank_b[i]));
+        end
+    endgenerate
+    // A MUX is still needed for readout; the decoder enables ONLY one RO
+    // in each bank. Both selectors are latched at START.
+    wire selected_a = bank_a[selected_index];
+    wire selected_b = bank_b[selected_index];
+
+    // Real-hardware digital self-test clock source.  Only used when ui[6]
+    // was high at START, and never enables the oscillator banks.
+    // Negedge-derived phases avoid clock gating at the exact FSM posedge.
+    reg [1:0] test_phase;
+    always @(negedge clk or negedge rst_n) begin
+        if (!rst_n)
+            test_phase <= 2'b00;
+        else if (!running)
+            test_phase <= 2'b00;
+        else
+            test_phase <= test_phase + 2'b01;
+    end
+    wire test_a = test_phase[0]; // 512 rising edges in 1024 clk periods
+    wire test_b = test_slow_b_q ? test_phase[1] : test_phase[0];
+    wire edge_clk_a = test_mode_q ? test_a : selected_a;
+    wire edge_clk_b = test_mode_q ? test_b : selected_b;
+
+    wire [23:0] raw_a, raw_b;
+    wire raw_ov_a, raw_ov_b;
+    (* keep = "true", dont_touch = "true" *)
+    ro_puf_v8_ripple24 u_counter_a (
+        .clk_edges(edge_clk_a), .rst_count_n(rst_count_n),
+        .count(raw_a), .overflow(raw_ov_a)
+    );
+    (* keep = "true", dont_touch = "true" *)
+    ro_puf_v8_ripple24 u_counter_b (
+        .clk_edges(edge_clk_b), .rst_count_n(rst_count_n),
+        .count(raw_b), .overflow(raw_ov_b)
+    );
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            state          <= S_IDLE;
+            run_cycles     <= 10'd0;
+            drain_cycles   <= 5'd0;
+            selected_index <= 5'd0;
+            test_mode_q    <= 1'b0;
+            test_slow_b_q  <= 1'b0;
+            start_meta     <= 1'b0;
+            start_sync     <= 1'b0;
+            start_delay    <= 1'b0;
+            saved_a        <= 24'd0;
+            saved_b        <= 24'd0;
+            done_q         <= 1'b0;
+            puf_bit_q      <= 1'b0;
+            tie_q          <= 1'b0;
+            ov_a_q         <= 1'b0;
+            ov_b_q         <= 1'b0;
+        end else begin
+            start_meta  <= ui_in[5];
+            start_sync  <= start_meta;
+            start_delay <= start_sync;
+            if (!ena) begin
+                state        <= S_IDLE;
+                run_cycles   <= 10'd0;
+                drain_cycles <= 5'd0;
+                done_q       <= 1'b0;
+                puf_bit_q    <= 1'b0;
+                tie_q        <= 1'b0;
+                ov_a_q       <= 1'b0;
+                ov_b_q       <= 1'b0;
+            end else begin
+                case (state)
+                    S_IDLE: begin
+                        if (start_pulse) begin
+                            selected_index <= ui_in[4:0];
+                            test_mode_q    <= ui_in[6];
+                            test_slow_b_q  <= ui_in[7];
+                            done_q         <= 1'b0;
+                            puf_bit_q      <= 1'b0;
+                            tie_q          <= 1'b0;
+                            ov_a_q         <= 1'b0;
+                            ov_b_q         <= 1'b0;
+                            state          <= S_CLEAR;
+                        end
+                    end
+                    S_CLEAR: begin
+                        run_cycles   <= 10'd0;
+                        drain_cycles <= 5'd0;
+                        state        <= S_ARM;
+                    end
+                    S_ARM: begin
+                        state <= S_RUN;
+                    end
+                    S_RUN: begin
+                        if (run_cycles == LAST_RUN) begin
+                            run_cycles   <= 10'd0;
+                            drain_cycles <= 5'd0;
+                            state        <= S_DRAIN;
+                        end else begin
+                            run_cycles <= run_cycles + 10'd1;
+                        end
+                    end
+                    S_DRAIN: begin
+                        if (drain_cycles == LAST_DRAIN)
+                            state <= S_CAPTURE;
+                        else
+                            drain_cycles <= drain_cycles + 5'd1;
+                    end
+                    S_CAPTURE: begin
+                        // Both clocks have stopped and the ripple carry chain
+                        // has had 16 reference cycles to settle.
+                        saved_a <= raw_a;
+                        saved_b <= raw_b;
+                        ov_a_q  <= raw_ov_a;
+                        ov_b_q  <= raw_ov_b;
+                        if (raw_ov_a || raw_ov_b) begin
+                            puf_bit_q <= 1'b0; // invalid, not a PUF response
+                            tie_q     <= 1'b0;
+                        end else begin
+                            puf_bit_q <= (raw_a > raw_b);
+                            tie_q     <= (raw_a == raw_b);
+                        end
+                        done_q <= 1'b1;
+                        state  <= S_IDLE;
+                    end
+                    default: state <= S_IDLE;
+                endcase
+            end
+        end
+    end
+
+    wire busy = (state != S_IDLE);
+    wire valid_result = done_q && !ov_a_q && !ov_b_q;
+    reg [7:0] read_byte;
+    always @* begin
+        case (uio_in[2:0])
+            3'b000: read_byte = saved_a[7:0];
+            3'b001: read_byte = saved_a[15:8];
+            3'b010: read_byte = saved_a[23:16];
+            3'b011: read_byte = saved_b[7:0];
+            3'b100: read_byte = saved_b[15:8];
+            3'b101: read_byte = saved_b[23:16];
+            3'b110: read_byte = {valid_result, test_mode_q, ov_b_q,
+                                ov_a_q, busy, done_q, tie_q, puf_bit_q};
+            default: read_byte = 8'd0;
+        endcase
+    end
+    assign uo_out  = read_byte;
+    assign uio_out = {tie_q, done_q, puf_bit_q,
+                      (running ? (test_mode_q ? test_b : selected_b) : 1'b0),
+                      (running ? (test_mode_q ? test_a : selected_a) : 1'b0),
+                      3'b000};
+    assign uio_oe  = 8'b11111000;
+    wire _unused = &{uio_in[7:3], 1'b0};
+endmodule
+`default_nettype wire
