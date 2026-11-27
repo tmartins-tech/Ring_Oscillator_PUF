@@ -58,10 +58,14 @@ module ro_puf_v8_ripple24 (
     output wire [23:0] count,
     output reg        overflow
 );
-    (* keep = "true" *) reg [23:0] q;
+    // Every ripple stage is an INDEPENDENT flip-flop with its own clock.
+    // Do not write to different slices of a shared reg from multiple always
+    // blocks: Verilator rejects that as MULTIDRIVEN, and it obscures the CDC.
+    (* keep = "true" *) wire [23:0] q;
     genvar k;
     generate
         for (k = 0; k < 24; k = k + 1) begin : g_bit
+            (* keep = "true" *) reg q_bit;
             wire c;
             if (k == 0) begin : g_first
                 assign c = clk_edges;
@@ -70,10 +74,11 @@ module ro_puf_v8_ripple24 (
             end
             always @(posedge c or negedge rst_count_n) begin
                 if (!rst_count_n)
-                    q[k] <= 1'b0;
+                    q_bit <= 1'b0;
                 else
-                    q[k] <= ~q[k];
+                    q_bit <= ~q_bit;
             end
+            assign q[k] = q_bit;
         end
     endgenerate
 
