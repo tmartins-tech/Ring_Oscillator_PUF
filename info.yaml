@@ -1,56 +1,42 @@
-# Tiny Tapeout project information
+# Tiny Tapeout SKY130 — RO-PUF V8 (experimental; pre-silicon)
 project:
-  title:        ""      # Project title
-  author:       ""      # Your name
-  discord:      ""      # Your discord username, for communication and automatically assigning you a Tapeout role (optional)
-  description:  ""      # One line description of what your project does
-  language:     "Verilog" # other examples include SystemVerilog, Amaranth, VHDL, etc
-  clock_hz:     0       # Clock frequency in Hz (or 0 if not applicable)
-
-  # How many tiles your design occupies? A single tile is about 167x108 uM.
-  tiles: "1x1"          # Valid values: 1x1, 1x2, 2x2, 3x2, 4x2, 6x2 or 8x2
-
-  # Your top module name must start with "tt_um_". Make it unique by including your github username:
-  top_module:  "tt_um_example"
-
-  # List your project's source files here.
-  # Source files must be in ./src and you must list each source file separately, one per line.
-  # Don't forget to also update `PROJECT_SOURCES` in test/Makefile.
+  title: "RO-PUF V8 - 64 ROs Dual Ripple Counter"
+  author: "tmartins-tech"
+  discord: ""
+  description: "Two banks of 32 enabled SKY130 ring oscillators, common selection, 24-bit ripple counters, compare/readout and digital self-test"
+  language: "Verilog"
+  clock_hz: 0 # External reference clock is user-configurable; count window is 1024 cycles
+  tiles: "2x2" # Initial layout allocation; confirm fit using the GDS job
+  top_module: "tt_um_tmartins_ro_puf_v8"
   source_files:
     - "project.v"
 
-# The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.
-# This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).
 pinout:
-  # Inputs
-  ui[0]: ""
-  ui[1]: ""
-  ui[2]: ""
-  ui[3]: ""
-  ui[4]: ""
-  ui[5]: ""
-  ui[6]: ""
-  ui[7]: ""
+  ui[0]: "SEL0"
+  ui[1]: "SEL1"
+  ui[2]: "SEL2"
+  ui[3]: "SEL3"
+  ui[4]: "SEL4"
+  ui[5]: "START"
+  ui[6]: "TEST_MODE"
+  ui[7]: "TEST_SLOW_B"
 
-  # Outputs
-  uo[0]: ""
-  uo[1]: ""
-  uo[2]: ""
-  uo[3]: ""
-  uo[4]: ""
-  uo[5]: ""
-  uo[6]: ""
-  uo[7]: ""
+  uo[0]: "READ_D0"
+  uo[1]: "READ_D1"
+  uo[2]: "READ_D2"
+  uo[3]: "READ_D3"
+  uo[4]: "READ_D4"
+  uo[5]: "READ_D5"
+  uo[6]: "READ_D6"
+  uo[7]: "READ_D7"
 
-  # Bidirectional pins
-  uio[0]: ""
-  uio[1]: ""
-  uio[2]: ""
-  uio[3]: ""
-  uio[4]: ""
-  uio[5]: ""
-  uio[6]: ""
-  uio[7]: ""
+  uio[0]: "READ_ADDR0"
+  uio[1]: "READ_ADDR1"
+  uio[2]: "READ_ADDR2"
+  uio[3]: "RO_A_OUT"
+  uio[4]: "RO_B_OUT"
+  uio[5]: "PUF_BIT"
+  uio[6]: "DONE"
+  uio[7]: "TIE"
 
-# Do not change!
 yaml_version: 6
