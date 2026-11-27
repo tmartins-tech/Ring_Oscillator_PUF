@@ -17,9 +17,19 @@ async def cycles(dut, n):
 
 
 async def addr(dut, a):
+    # The byte read port is combinational.  Gate-level SKY130 simulation has
+    # cell delays, so 3 ns is not enough to assume the address-to-data mux
+    # has settled.  Allow a generous read access time, then verify stability.
+    # The captured counters do not change while DONE is high.
     dut.uio_in.value = a
-    await Timer(3, unit="ns")
-    return int(dut.uo_out.value)
+    await Timer(40, unit="ns")
+    value = int(dut.uo_out.value)
+    await Timer(20, unit="ns")
+    value_check = int(dut.uo_out.value)
+    assert value == value_check, (
+        f"Read bus unstable at address {a}: {value:#04x} -> {value_check:#04x}"
+    )
+    return value_check
 
 
 async def read_count(dut, base):
