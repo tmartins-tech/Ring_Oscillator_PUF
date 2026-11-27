@@ -125,6 +125,11 @@ module tt_um_tmartins_ro_puf_v8 (
     // ui[5]    START rising edge (2-stage synchronized)
     // ui[6]    TEST_MODE: use digital test clocks, no oscillators
     // ui[7]    TEST_SLOW_B: B = 1/2 A when TEST_MODE=1; else B=A
+    // In TEST_MODE only, reserved challenge indices inject diagnostics:
+    //   30: B faster than A (with TEST_SLOW_B=1)
+    //   29: no pulses on A; 28: no pulses on B; 25: neither pulses
+    //   27: simulated A overflow; 26: simulated B overflow
+    // These are TEST ONLY cases; all 32 indices select physical ROs normally.
     // uio[2:0] INPUT: byte address for uo_out[7:0]
     // uio[3]   OUTPUT: active oscillator/test signal A (optional monitor)
     // uio[4]   OUTPUT: active oscillator/test signal B (optional monitor)
@@ -203,13 +208,30 @@ module tt_um_tmartins_ro_puf_v8 (
                 test_b_half_q <= ~test_b_half_q;
         end
     end
-    wire test_a = test_a_q;
-    wire test_b = test_slow_b_q ? test_b_half_q : test_a_q;
+    // TEST_MODE diagnostics. Reserved index codes affect only the source
+    // of the test clocks, never the physical RO selection or 1024-cycle gate.
+    wire test_swap = (selected_index == 5'd30) && test_slow_b_q;
+    wire test_silent_a = (selected_index == 5'd29) ||
+                         (selected_index == 5'd25);
+    wire test_silent_b = (selected_index == 5'd28) ||
+                         (selected_index == 5'd25);
+    wire test_a = test_silent_a ? 1'b0 :
+                  test_swap ? test_b_half_q : test_a_q;
+    wire test_b = test_silent_b ? 1'b0 :
+                  test_swap ? test_a_q :
+                  test_slow_b_q ? test_b_half_q : test_a_q;
     wire edge_clk_a = test_mode_q ? test_a : selected_a;
     wire edge_clk_b = test_mode_q ? test_b : selected_b;
 
     wire [23:0] raw_a, raw_b;
     wire raw_ov_a, raw_ov_b;
+    // Overflow injection tests the capture/status/invalidation path, NOT the
+    // 2^24-pulse rollover of the physical ripple counter. The latter is not
+    // reachable within a 1024-reference-cycle digital self-test window.
+    wire overflow_a_seen = raw_ov_a ||
+                           (test_mode_q && selected_index == 5'd27);
+    wire overflow_b_seen = raw_ov_b ||
+                           (test_mode_q && selected_index == 5'd26);
     (* keep = "true", dont_touch = "true" *)
     ro_puf_v8_ripple24 u_counter_a (
         .clk_edges(edge_clk_a), .rst_count_n(rst_count_n),
@@ -299,9 +321,14 @@ module tt_um_tmartins_ro_puf_v8 (
                         // has had 16 reference cycles to settle.
                         saved_a <= raw_a;
                         saved_b <= raw_b;
-                        ov_a_q  <= raw_ov_a;
-                        ov_b_q  <= raw_ov_b;
-                        if (raw_ov_a || raw_ov_b) begin
+                        ov_a_q  <= overflow_a_seen;
+                        ov_b_q  <= overflow_b_seen;
+                        // No-pulse detection: a stopped oscillator cannot
+                        // yield a meaningful A/B frequency comparison.
+                        // This detects a zero count, not a RO that stalls
+                        // after producing one or more pulses.
+                        if (overflow_a_seen || overflow_b_seen ||
+                            raw_a == 24'd0 || raw_b == 24'd0) begin
                             puf_bit_q <= 1'b0; // invalid, not a PUF response
                             tie_q     <= 1'b0;
                         end else begin
@@ -318,7 +345,8 @@ module tt_um_tmartins_ro_puf_v8 (
     end
 
     wire busy = (state != S_IDLE);
-    wire valid_result = done_q && !ov_a_q && !ov_b_q;
+    wire valid_result = done_q && !ov_a_q && !ov_b_q &&
+                        (saved_a != 24'd0) && (saved_b != 24'd0);
     reg [7:0] read_byte;
     always @* begin
         case (uio_in[2:0])
