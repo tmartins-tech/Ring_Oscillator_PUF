@@ -146,6 +146,11 @@ module tt_um_tmartins_ro_puf_v8 (
     reg [9:0] run_cycles;
     reg [4:0] drain_cycles;
     reg [4:0] selected_index;
+    // Registered counter reset control: a combinational decode of `state`
+    // can glitch during S_RUN -> S_DRAIN (3'b011 -> 3'b100), producing a
+    // spurious asynchronous reset and false ripple carry. Hold the reset
+    // release through a dedicated flop instead.
+    reg       count_reset_n_q;
     reg       test_mode_q, test_slow_b_q;
     reg       done_q, puf_bit_q, tie_q, ov_a_q, ov_b_q;
     reg [23:0] saved_a, saved_b;
@@ -154,9 +159,11 @@ module tt_um_tmartins_ro_puf_v8 (
     wire start_pulse = start_sync & ~start_delay;
     wire running = ena && rst_n && (state == S_RUN);
     wire ro_running = running && !test_mode_q;
-    // Asynchronous reset applied while CLEAR. Released for one full ARM cycle
-    // before either oscillator is activated. ARM is not RO stabilization.
-    wire rst_count_n = rst_n && ena && (state != S_CLEAR);
+    // Asynchronous counter reset is asserted on START and is released by
+    // a REGISTERED control during CLEAR -> ARM. It stays high for the
+    // entire measurement, drain and capture; no combinational state decode
+    // is allowed on the asynchronous reset input of a ripple stage.
+    wire rst_count_n = rst_n && ena && count_reset_n_q;
 
     (* keep = "true" *) wire [31:0] bank_a, bank_b;
     genvar i;
@@ -220,6 +227,7 @@ module tt_um_tmartins_ro_puf_v8 (
             run_cycles     <= 10'd0;
             drain_cycles   <= 5'd0;
             selected_index <= 5'd0;
+            count_reset_n_q <= 1'b0;
             test_mode_q    <= 1'b0;
             test_slow_b_q  <= 1'b0;
             start_meta     <= 1'b0;
@@ -238,6 +246,7 @@ module tt_um_tmartins_ro_puf_v8 (
             start_delay <= start_sync;
             if (!ena) begin
                 state        <= S_IDLE;
+                count_reset_n_q <= 1'b0;
                 run_cycles   <= 10'd0;
                 drain_cycles <= 5'd0;
                 done_q       <= 1'b0;
@@ -249,6 +258,7 @@ module tt_um_tmartins_ro_puf_v8 (
                 case (state)
                     S_IDLE: begin
                         if (start_pulse) begin
+                            count_reset_n_q <= 1'b0;
                             selected_index <= ui_in[4:0];
                             test_mode_q    <= ui_in[6];
                             test_slow_b_q  <= ui_in[7];
@@ -261,9 +271,10 @@ module tt_um_tmartins_ro_puf_v8 (
                         end
                     end
                     S_CLEAR: begin
-                        run_cycles   <= 10'd0;
-                        drain_cycles <= 5'd0;
-                        state        <= S_ARM;
+                        run_cycles     <= 10'd0;
+                        drain_cycles   <= 5'd0;
+                        count_reset_n_q <= 1'b1;
+                        state          <= S_ARM;
                     end
                     S_ARM: begin
                         state <= S_RUN;
